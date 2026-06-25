@@ -43,6 +43,43 @@ final class MenuBarController: NSObject {
         NSApplication.shared.terminate(nil)
     }
 
+    @objc private func calibrate() {
+        NSApplication.shared.activate(ignoringOtherApps: true)
+
+        let alert = NSAlert()
+        alert.messageText = "Calibrer RoomSense"
+        alert.informativeText = "Entre la température réelle de la pièce en °C."
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "Enregistrer")
+        alert.addButton(withTitle: "Annuler")
+
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 180, height: 24))
+        input.placeholderString = "ex. 28,5"
+        if let calibratedTemperature = AppSettings.calibratedRoomTemperatureCelsius {
+            input.stringValue = String(format: "%.1f", calibratedTemperature)
+        }
+        alert.accessoryView = input
+
+        guard alert.runModal() == .alertFirstButtonReturn else {
+            return
+        }
+
+        guard let temperature = parseTemperature(input.stringValue), (-20...60).contains(temperature) else {
+            showInvalidCalibrationAlert()
+            return
+        }
+
+        AppSettings.calibratedRoomTemperatureCelsius = temperature
+        estimator.resetFilter()
+        updateReading()
+    }
+
+    @objc private func resetCalibration() {
+        AppSettings.calibratedRoomTemperatureCelsius = nil
+        estimator.resetFilter()
+        updateReading()
+    }
+
     private func updateReading() {
         let reading = estimator.currentReading()
 
@@ -83,6 +120,21 @@ final class MenuBarController: NSObject {
         menu.addItem(disabledItem("Température estimée : \(detailTemperature(for: reading))"))
         menu.addItem(disabledItem("Confiance : \(confidenceLabel(for: reading.confidence))"))
         menu.addItem(disabledItem("Source : \(sourceLabel(for: reading))"))
+        menu.addItem(disabledItem("Calibration : \(calibrationLabel())"))
+        menu.addItem(.separator())
+
+        let calibrateItem = NSMenuItem(title: "Calibrer...", action: #selector(calibrate), keyEquivalent: "")
+        calibrateItem.target = self
+        menu.addItem(calibrateItem)
+
+        let resetCalibrationItem = NSMenuItem(
+            title: "Réinitialiser calibration",
+            action: #selector(resetCalibration),
+            keyEquivalent: ""
+        )
+        resetCalibrationItem.target = self
+        resetCalibrationItem.isEnabled = AppSettings.hasCalibration
+        menu.addItem(resetCalibrationItem)
         menu.addItem(.separator())
 
         let quitItem = NSMenuItem(title: "Quitter", action: #selector(quit), keyEquivalent: "q")
@@ -96,5 +148,36 @@ final class MenuBarController: NSObject {
         let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         item.isEnabled = false
         return item
+    }
+
+    private func calibrationLabel() -> String {
+        guard let temperature = AppSettings.calibratedRoomTemperatureCelsius else {
+            return "non définie"
+        }
+
+        return String(format: "%.1f°C", temperature)
+    }
+
+    private func parseTemperature(_ value: String) -> Double? {
+        let trimmedValue = value.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let formatter = NumberFormatter()
+        formatter.locale = .current
+        formatter.numberStyle = .decimal
+
+        if let number = formatter.number(from: trimmedValue) {
+            return number.doubleValue
+        }
+
+        return Double(trimmedValue.replacingOccurrences(of: ",", with: "."))
+    }
+
+    private func showInvalidCalibrationAlert() {
+        let alert = NSAlert()
+        alert.messageText = "Calibration invalide"
+        alert.informativeText = "Entre une valeur réaliste entre -20°C et 60°C."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
     }
 }

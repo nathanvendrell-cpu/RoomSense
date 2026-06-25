@@ -24,10 +24,15 @@ final class TemperatureEstimator {
         return TemperatureReading(
             valueCelsius: roomTemperature,
             confidence: confidence(from: snapshot),
-            source: "mock + modèle thermique Mac",
+            source: sourceLabel(),
             isEstimated: true,
             timestamp: now
         )
+    }
+
+    func resetFilter() {
+        filteredRoomTemperature = nil
+        lastReadingDate = nil
     }
 
     private func ambientProxyTemperature(at date: Date, macHeatBias: Double) -> Double {
@@ -41,7 +46,7 @@ final class TemperatureEstimator {
 
         // The proxy acts like a future low-temperature internal/chassis sensor:
         // room temperature plus part of the Mac's own heat, then corrected below.
-        return AppSettings.mockBaseTemperatureCelsius
+        return AppSettings.roomTemperatureBaselineCelsius
             + roomDrift
             + macHeatBias * AppSettings.proxyHeatLeakFactor
     }
@@ -79,13 +84,21 @@ final class TemperatureEstimator {
         let batteryPenalty = snapshot.batteryLevel == nil ? 0.02 : 0
         let confidence = AppSettings.confidenceBase
             + idleScore * AppSettings.confidenceIdleWeight
-            + AppSettings.confidenceCalibrationBonus
+            + (AppSettings.hasCalibration ? AppSettings.confidenceCalibrationBonus : 0)
             - chargingPenalty
             - thermalConfidencePenalty(for: snapshot.thermalState)
             - sensorPenalty
             - batteryPenalty
 
-        return clamp(confidence, range: 0.05...0.45)
+        return clamp(confidence, range: 0.05...0.62)
+    }
+
+    private func sourceLabel() -> String {
+        if AppSettings.hasCalibration {
+            return "calibration utilisateur + modèle thermique Mac"
+        }
+
+        return "non calibré / base mock 23°C"
     }
 
     private func thermalHeatBias(for state: ProcessInfo.ThermalState) -> Double {
