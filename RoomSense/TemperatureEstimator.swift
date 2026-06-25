@@ -1,5 +1,6 @@
 import Foundation
 import Darwin.Mach
+import IOKit
 import IOKit.ps
 
 final class TemperatureEstimator {
@@ -8,13 +9,13 @@ final class TemperatureEstimator {
     private let phaseOffset = Double.random(in: 0...(2 * Double.pi))
     private var filteredRoomTemperature: Double?
     private var lastReadingDate: Date?
+    private var previousBatterySample: BatteryThermalSample?
+    private var filteredBatterySlopeCelsiusPerSecond: Double?
 
     func currentReading() -> TemperatureReading {
         let now = Date()
         let snapshot = sensorProvider.currentSnapshot()
-        let macHeatBias = estimatedMacHeatBias(from: snapshot)
-        let ambientProxy = ambientProxyTemperature(at: now, macHeatBias: macHeatBias)
-        let rawRoomTemperature = ambientProxy - macHeatBias
+        let rawRoomTemperature = rawRoomTemperature(from: snapshot, at: now)
         let roomTemperature = smoothedTemperature(rawRoomTemperature, at: now)
 
         // TODO: Remplacer ambientProxyTemperature par une vraie lecture de capteurs internes Mac.
@@ -24,7 +25,7 @@ final class TemperatureEstimator {
         return TemperatureReading(
             valueCelsius: roomTemperature,
             confidence: confidence(from: snapshot),
-            source: sourceLabel(),
+            source: sourceLabel(for: snapshot),
             isEstimated: true,
             timestamp: now
         )
@@ -33,6 +34,79 @@ final class TemperatureEstimator {
     func resetFilter() {
         filteredRoomTemperature = nil
         lastReadingDate = nil
+        previousBatterySample = nil
+        filteredBatterySlopeCelsiusPerSecond = nil
+    }
+
+    private func rawRoomTemperature(from snapshot: HostSensorSnapshot, at date: Date) -> Double {
+        if let batteryTemperature = snapshot.batteryTemperatureCelsius {
+            let differentialEstimate = ambientTemperatureFromBattery(
+                batteryTemperature,
+                snapshot: snapshot,
+                at: date
+            )
+
+            if AppSettings.hasCalibration {
+                return differentialEstimate * 0.8 + AppSettings.roomTemperatureBaselineCelsius * 0.2
+            }
+
+            return differentialEstimate
+        }
+
+        let macHeatBias = estimatedMacHeatBias(from: snapshot)
+        let ambientProxy = ambientProxyTemperature(at: date, macHeatBias: macHeatBias)
+        return ambientProxy - macHeatBias
+    }
+
+    private func ambientTemperatureFromBattery(
+        _ batteryTemperature: Double,
+        snapshot: HostSensorSnapshot,
+        at date: Date
+    ) -> Double {
+        let slope = batterySlopeCelsiusPerSecond(batteryTemperature, at: date)
+        let differentialLead = clamp(
+            slope * AppSettings.batteryThermalTimeConstant,
+            range: -AppSettings.maxDifferentialCorrectionCelsius...AppSettings.maxDifferentialCorrectionCelsius
+        )
+        let heatBias = estimatedBatteryHeatBias(from: snapshot)
+
+        // Thermal inverse: T_room ~= T_battery + tau * dT_battery/dt - heat_bias.
+        return batteryTemperature + differentialLead - heatBias
+    }
+
+    private func batterySlopeCelsiusPerSecond(_ batteryTemperature: Double, at date: Date) -> Double {
+        defer {
+            previousBatterySample = BatteryThermalSample(
+                temperatureCelsius: batteryTemperature,
+                timestamp: date
+            )
+        }
+
+        guard
+            let previousBatterySample,
+            date > previousBatterySample.timestamp
+        else {
+            return filteredBatterySlopeCelsiusPerSecond ?? 0
+        }
+
+        let elapsed = date.timeIntervalSince(previousBatterySample.timestamp)
+        guard elapsed > 0 else {
+            return filteredBatterySlopeCelsiusPerSecond ?? 0
+        }
+
+        let rawSlope = (batteryTemperature - previousBatterySample.temperatureCelsius) / elapsed
+        let smoothedSlope: Double
+
+        if let filteredBatterySlopeCelsiusPerSecond {
+            smoothedSlope = filteredBatterySlopeCelsiusPerSecond
+                + AppSettings.batterySlopeSmoothingFactor
+                * (rawSlope - filteredBatterySlopeCelsiusPerSecond)
+        } else {
+            smoothedSlope = rawSlope
+        }
+
+        filteredBatterySlopeCelsiusPerSecond = smoothedSlope
+        return smoothedSlope
     }
 
     private func ambientProxyTemperature(at date: Date, macHeatBias: Double) -> Double {
@@ -61,6 +135,20 @@ final class TemperatureEstimator {
         return cpuBias + acBias + chargingBias + thermalBias
     }
 
+    private func estimatedBatteryHeatBias(from snapshot: HostSensorSnapshot) -> Double {
+        let cpuLoad = snapshot.cpuLoad ?? AppSettings.assumedCPULoadWhenUnavailable
+        let cpuBias = cpuLoad * AppSettings.batteryCPUHeatBiasAtFullLoadCelsius
+        let acBias = snapshot.isOnACPower ? AppSettings.batteryACPowerHeatBiasCelsius : 0
+        let chargingBias = snapshot.isCharging ? AppSettings.batteryChargingHeatBiasCelsius : 0
+        let directBatteryPowerBias = min((snapshot.batteryPowerWatts ?? 0) * 0.18, 1.2)
+
+        return cpuBias
+            + acBias
+            + chargingBias
+            + directBatteryPowerBias
+            + thermalBatteryHeatBias(for: snapshot.thermalState)
+    }
+
     private func smoothedTemperature(_ rawTemperature: Double, at date: Date) -> Double {
         guard let previous = filteredRoomTemperature, let lastReadingDate else {
             filteredRoomTemperature = rawTemperature
@@ -82,18 +170,34 @@ final class TemperatureEstimator {
         let chargingPenalty = snapshot.isCharging ? 0.08 : 0
         let sensorPenalty = snapshot.cpuLoad == nil ? 0.08 : 0
         let batteryPenalty = snapshot.batteryLevel == nil ? 0.02 : 0
+        let batteryTemperatureBonus = snapshot.batteryTemperatureCelsius == nil
+            ? 0
+            : AppSettings.confidenceBatterySensorBonus
+        let differentialPenalty = batteryDifferentialConfidencePenalty()
         let confidence = AppSettings.confidenceBase
             + idleScore * AppSettings.confidenceIdleWeight
             + (AppSettings.hasCalibration ? AppSettings.confidenceCalibrationBonus : 0)
+            + batteryTemperatureBonus
             - chargingPenalty
             - thermalConfidencePenalty(for: snapshot.thermalState)
             - sensorPenalty
             - batteryPenalty
+            - differentialPenalty
 
-        return clamp(confidence, range: 0.05...0.62)
+        return clamp(confidence, range: 0.05...0.78)
     }
 
-    private func sourceLabel() -> String {
+    private func sourceLabel(for snapshot: HostSensorSnapshot) -> String {
+        if let batteryTemperature = snapshot.batteryTemperatureCelsius {
+            let batteryLabel = String(format: "batterie %.1f°C + différentiel", batteryTemperature)
+
+            if AppSettings.hasCalibration {
+                return "calibration utilisateur + \(batteryLabel)"
+            }
+
+            return batteryLabel
+        }
+
         if AppSettings.hasCalibration {
             return "calibration utilisateur + modèle thermique Mac"
         }
@@ -116,6 +220,21 @@ final class TemperatureEstimator {
         }
     }
 
+    private func thermalBatteryHeatBias(for state: ProcessInfo.ThermalState) -> Double {
+        switch state {
+        case .nominal:
+            return 0
+        case .fair:
+            return 0.35
+        case .serious:
+            return 0.9
+        case .critical:
+            return 1.6
+        @unknown default:
+            return 0.55
+        }
+    }
+
     private func thermalConfidencePenalty(for state: ProcessInfo.ThermalState) -> Double {
         switch state {
         case .nominal:
@@ -131,6 +250,18 @@ final class TemperatureEstimator {
         }
     }
 
+    private func batteryDifferentialConfidencePenalty() -> Double {
+        let differentialLead = abs(
+            (filteredBatterySlopeCelsiusPerSecond ?? 0) * AppSettings.batteryThermalTimeConstant
+        )
+        let normalizedLead = clamp(
+            differentialLead / AppSettings.maxDifferentialCorrectionCelsius,
+            range: 0...1
+        )
+
+        return normalizedLead * 0.08
+    }
+
     private func clamp(_ value: Double, range: ClosedRange<Double>) -> Double {
         min(max(value, range.lowerBound), range.upperBound)
     }
@@ -142,6 +273,13 @@ struct HostSensorSnapshot {
     let isOnACPower: Bool
     let isCharging: Bool
     let batteryLevel: Double?
+    let batteryTemperatureCelsius: Double?
+    let batteryPowerWatts: Double?
+}
+
+private struct BatteryThermalSample {
+    let temperatureCelsius: Double
+    let timestamp: Date
 }
 
 final class SystemSensorProvider {
@@ -149,13 +287,16 @@ final class SystemSensorProvider {
 
     func currentSnapshot() -> HostSensorSnapshot {
         let powerSource = currentPowerSource()
+        let batterySensor = currentBatterySensor()
 
         return HostSensorSnapshot(
             cpuLoad: currentCPULoad(),
             thermalState: ProcessInfo.processInfo.thermalState,
             isOnACPower: powerSource?.isOnACPower ?? false,
             isCharging: powerSource?.isCharging ?? false,
-            batteryLevel: powerSource?.batteryLevel
+            batteryLevel: powerSource?.batteryLevel,
+            batteryTemperatureCelsius: batterySensor?.temperatureCelsius,
+            batteryPowerWatts: batterySensor?.powerWatts
         )
     }
 
@@ -216,8 +357,8 @@ final class SystemSensorProvider {
             }
 
             if
-                let currentCapacity = description[kIOPSCurrentCapacityKey as String] as? Double,
-                let maxCapacity = description[kIOPSMaxCapacityKey as String] as? Double,
+                let currentCapacity = numberValue(description[kIOPSCurrentCapacityKey as String]),
+                let maxCapacity = numberValue(description[kIOPSMaxCapacityKey as String]),
                 maxCapacity > 0
             {
                 batteryLevel = currentCapacity / maxCapacity
@@ -229,6 +370,88 @@ final class SystemSensorProvider {
             isCharging: isCharging,
             batteryLevel: batteryLevel
         )
+    }
+
+    private func currentBatterySensor() -> BatterySensorSnapshot? {
+        let service = IOServiceGetMatchingService(
+            kIOMainPortDefault,
+            IOServiceMatching("AppleSmartBattery")
+        )
+
+        guard service != IO_OBJECT_NULL else {
+            return nil
+        }
+
+        defer {
+            IOObjectRelease(service)
+        }
+
+        let rawTemperature = registryNumber("Temperature", service: service)
+            ?? registryNumber("VirtualTemperature", service: service)
+        let temperatureCelsius = rawTemperature.map(normalizedBatteryTemperature)
+        let voltageMillivolts = registryNumber("Voltage", service: service)
+            ?? registryNumber("AppleRawBatteryVoltage", service: service)
+        let amperageMilliamps = registryNumber("Amperage", service: service)
+            ?? registryNumber("InstantAmperage", service: service)
+
+        let powerWatts: Double?
+        if let voltageMillivolts, let amperageMilliamps {
+            powerWatts = abs(voltageMillivolts * amperageMilliamps) / 1_000_000
+        } else {
+            powerWatts = nil
+        }
+
+        guard temperatureCelsius != nil || powerWatts != nil else {
+            return nil
+        }
+
+        return BatterySensorSnapshot(
+            temperatureCelsius: temperatureCelsius,
+            powerWatts: powerWatts
+        )
+    }
+
+    private func registryNumber(_ key: String, service: io_registry_entry_t) -> Double? {
+        guard
+            let value = IORegistryEntryCreateCFProperty(
+                service,
+                key as CFString,
+                kCFAllocatorDefault,
+                0
+            )?.takeRetainedValue()
+        else {
+            return nil
+        }
+
+        return numberValue(value)
+    }
+
+    private func normalizedBatteryTemperature(_ rawValue: Double) -> Double {
+        if rawValue > 2_000 {
+            return rawValue / 100
+        }
+
+        if rawValue > 200 {
+            return rawValue / 10
+        }
+
+        return rawValue
+    }
+
+    private func numberValue(_ value: Any?) -> Double? {
+        if let number = value as? NSNumber {
+            return number.doubleValue
+        }
+
+        if let double = value as? Double {
+            return double
+        }
+
+        if let int = value as? Int {
+            return Double(int)
+        }
+
+        return nil
     }
 }
 
@@ -275,4 +498,9 @@ private struct PowerSourceSnapshot {
     let isOnACPower: Bool
     let isCharging: Bool
     let batteryLevel: Double?
+}
+
+private struct BatterySensorSnapshot {
+    let temperatureCelsius: Double?
+    let powerWatts: Double?
 }

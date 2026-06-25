@@ -24,6 +24,8 @@ The `~` symbol is intentional: the value is estimated, not measured directly by 
 
 macOS does not expose a stable public API for direct room temperature. RoomSense currently estimates room temperature by combining:
 
+- the MacBook battery temperature sensor when available,
+- a differential thermal model based on the battery temperature slope,
 - a user calibration when available,
 - a fallback mock ambient baseline around 23°C when not calibrated,
 - CPU load,
@@ -31,7 +33,13 @@ macOS does not expose a stable public API for direct room temperature. RoomSense
 - power source and charging state,
 - exponential smoothing to avoid abrupt jumps.
 
-Without calibration or an external sensor, the app cannot know the absolute room temperature. The Mac sensors are only useful for adjusting an estimate, not for discovering the real ambient temperature from scratch.
+The main estimate uses the battery as a slow thermal mass:
+
+```text
+T_room ~= T_battery + tau * dT_battery/dt - heat_bias
+```
+
+This means RoomSense can react when the Mac is warming up or cooling down toward the surrounding air. The estimate is still approximate because internal Mac heat and airflow affect the battery sensor.
 
 The architecture is prepared for future sources:
 

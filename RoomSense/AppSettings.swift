@@ -20,6 +20,15 @@ enum AppSettings {
     static let confidenceBase = 0.2
     static let confidenceIdleWeight = 0.14
     static let confidenceCalibrationBonus = 0.18
+    static let confidenceBatterySensorBonus = 0.26
+
+    static let batteryThermalTimeConstant: TimeInterval = 900
+    static let batterySlopeSmoothingFactor = 0.28
+    static let maxDifferentialCorrectionCelsius = 8.0
+
+    static let batteryCPUHeatBiasAtFullLoadCelsius = 1.1
+    static let batteryACPowerHeatBiasCelsius = 0.25
+    static let batteryChargingHeatBiasCelsius = 1.3
 
     static var calibratedRoomTemperatureCelsius: Double? {
         get {
