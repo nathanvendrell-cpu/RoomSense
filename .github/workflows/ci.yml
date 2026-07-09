@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build RoomSense
+        run: |
+          xcodebuild \
+            -project RoomSense.xcodeproj \
+            -scheme RoomSense \
+            -configuration Debug \
+            CODE_SIGNING_ALLOWED=NO \
+            build
